@@ -1,0 +1,13 @@
+[Unit]
+Description=Job search agent (Saudi and remote jobs into the personal feed)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=hasson
+WorkingDirectory=/home/hasson/job_search_agent
+ExecStart=/home/hasson/job_search_agent/venv/bin/python /home/hasson/job_search_agent/jobs.py
+Nice=15
+IOSchedulingClass=idle
+TimeoutStartSec=3600

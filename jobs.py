@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Job search agent: openings in Saudi Arabia (and remote ones open to it), ranked for you.
 
-It reads the public job boards of companies that hire in Saudi Arabia, plus two remote-job boards,
-keeps the openings in jobs.db and ranks them with the settings below. The results go to the Jobs
-tab of the personal feed (http://SERVER_IP:8080). Tapping 👍 Save or 👎 Hide there moves similar
-jobs up or down in later runs. At night the local LLM (Ollama) writes a one-line summary for the
-best matches.
+Every few hours it reads the public job boards of companies that hire in Saudi Arabia, plus two
+remote-job boards, keeps the openings in jobs.db and ranks them with the settings below. The
+results go to the Jobs tab of the personal feed (http://SERVER_IP:8080). Tapping 👍 Save or
+👎 Hide there moves similar jobs up or down in later runs. At night the local LLM (Ollama)
+writes a one-line summary for the best matches.
 
-    ./venv/bin/python jobs.py           # one run
+    ./venv/bin/python jobs.py           # one run (the job-search.timer does this every 3 hours)
     ./venv/bin/python jobs.py --top 25  # print the current ranking without fetching anything
 """
 from __future__ import annotations
