@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Job search agent: openings in Saudi Arabia, ranked for you.
+"""Job search agent: openings in Saudi Arabia (and remote ones open to it), ranked for you.
 
-It reads the public job boards of companies that hire in Saudi Arabia, keeps the openings in jobs.db
-and ranks them with the settings below.
+It reads the public job boards of companies that hire in Saudi Arabia, plus two remote-job boards,
+keeps the openings in jobs.db and ranks them with the settings below.
 
     ./venv/bin/python jobs.py           # one run
     ./venv/bin/python jobs.py --top 25  # print the current ranking without fetching anything
@@ -16,7 +16,7 @@ import sqlite3
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import requests
@@ -54,6 +54,7 @@ LEVEL = {  # career stage: graduate and junior titles move up, senior ones down
 }
 CITY_BONUS = {"riyadh": 3}   # extra points for jobs in these cities
 SAUDI_BONUS = 1              # anywhere else in Saudi Arabia
+REMOTE_BONUS = 1             # remote jobs open to Saudi Arabia, the Middle East or the whole world
 SAUDI_NATIONAL_BONUS = 1     # jobs reserved for Saudi nationals
 
 # Company job boards: (board type, board name, company). The board name is the last part of the
@@ -67,6 +68,7 @@ COMPANIES = [
     ("greenhouse", "binance", "Binance"),
     ("greenhouse", "gitlab", "GitLab"),
     ("greenhouse", "databricks", "Databricks"),
+    ("greenhouse", "canonical", "Canonical"),
     ("workable", "lucidya", "Lucidya"),
     ("workable", "salla", "Salla"),
     ("workable", "foodics", "Foodics"),
@@ -78,10 +80,13 @@ COMPANIES = [
     ("ashby", "cohere", "Cohere"),
     ("ashby", "elevenlabs", "ElevenLabs"),
     ("ashby", "uipath", "UiPath"),
+    ("ashby", "supabase", "Supabase"),
     ("recruitee", "unifonic", "Unifonic"),
     ("bamboohr", "toyou", "ToYou"),
     ("bamboohr", "intelmatix", "Intelmatix"),
 ]
+REMOTE_BOARDS = ["remotive", "remoteok"]  # only jobs open to the region are kept
+REMOTE_EVERY_HOURS = 6                     # these boards ask for only a few requests a day
 
 
 HERE = Path(__file__).resolve().parent
@@ -92,6 +97,9 @@ JOBS_DB = HERE / "jobs.db"
 UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) job-search-agent/1.0"}
 KSA = re.compile(r"saudi|\bksa\b|riyadh|jedd?ah?\b|dammam|khobar|dhahran|makkah|mecca|madinah|medina|"
                  r"\bneom\b|tabuk|jubail|yanbu|\bkaec\b|king abdullah economic|\babha\b|qassim|buraidah|\btaif\b", re.I)
+OPEN_REGION = re.compile(r"worldwide|anywhere|global|middle east|\bmena\b|\bgcc\b|gulf|saudi|\bksa\b", re.I)
+EMEA = re.compile(r"\bemea\b", re.I)
+REMOTE = re.compile(r"remote|home[- ]based|work from home", re.I)
 GENERIC = re.compile(r"open application|future (job )?openings?|general application|talent pool|spontaneous", re.I)
 SAUDI_NATIONAL = re.compile(r"saudi (nationals?|only)\b|saudis only", re.I)
 
@@ -106,6 +114,18 @@ def now_utc() -> datetime:
 
 def iso(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_time(value) -> datetime | None:
+    """Read the date formats the boards use ('2026-08-26', '...T04:48:17-04:00', '... UTC')."""
+    if not value:
+        return None
+    text_ = str(value).strip().replace(" UTC", "+00:00").replace("Z", "+00:00")
+    try:
+        dt = datetime.fromisoformat(text_)
+    except ValueError:
+        return None
+    return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
 
 
 def plain(markup: str | None, limit: int = 6000) -> str:
@@ -222,8 +242,21 @@ def read_bamboohr(slug, company):
     return out
 
 
+def read_remotive(_slug, _company):
+    data = get_json("https://remotive.com/api/remote-jobs")
+    return [job(j["id"], j.get("company_name"), j.get("title"), j.get("candidate_required_location"), j.get("url"),
+                j.get("publication_date"), plain(j.get("description")), True) for j in data.get("jobs", [])]
+
+
+def read_remoteok(_slug, _company):
+    data = get_json("https://remoteok.com/api")
+    return [job(j["id"], j.get("company"), j.get("position"), j.get("location"), j.get("url"), j.get("date"),
+                plain(j.get("description")), True) for j in data[1:] if isinstance(j, dict) and j.get("id")]
+
+
 READERS = {"greenhouse": read_greenhouse, "ashby": read_ashby, "workable": read_workable,
-           "smartrecruiters": read_smartrecruiters, "recruitee": read_recruitee, "bamboohr": read_bamboohr}
+           "smartrecruiters": read_smartrecruiters, "recruitee": read_recruitee, "bamboohr": read_bamboohr,
+           "remotive": read_remotive, "remoteok": read_remoteok}
 
 # ---- Ranking -----------------------------------------------------------------------------------
 
@@ -240,11 +273,17 @@ def hits(pats, text_: str) -> list:
 
 
 def place(j: dict) -> tuple[float, bool]:
-    """(location points, keep it?). Kept: jobs in Saudi Arabia."""
-    if not is_saudi(j):
-        return 0, False
-    low = j["location"].lower()
-    return next((v for c, v in CITY_BONUS.items() if c in low), SAUDI_BONUS), True
+    """(location points, keep it?). Kept: in Saudi Arabia, or remote and open to the region."""
+    loc = j["location"]
+    if KSA.search(loc) or KSA.search(j["title"]):
+        low = loc.lower()
+        return next((v for c, v in CITY_BONUS.items() if c in low), SAUDI_BONUS), True
+    remote = j["remote"] or bool(REMOTE.search(loc))
+    if remote and OPEN_REGION.search(loc):
+        return REMOTE_BONUS, True
+    if remote and EMEA.search(loc):
+        return REMOTE_BONUS / 2, True
+    return 0, False
 
 
 def keep(j: dict) -> bool:
@@ -349,9 +388,15 @@ def as_dict(r: sqlite3.Row) -> dict:
 # ---- One run -----------------------------------------------------------------------------------
 
 
-def due_boards() -> list:
+def due_boards(con) -> list:
     """(board id, type, name, company) for every board to read this run."""
-    return [(f"{kind}/{slug}", kind, slug, company) for kind, slug, company in COMPANIES]
+    out = [(f"{kind}/{slug}", kind, slug, company) for kind, slug, company in COMPANIES]
+    for name in REMOTE_BOARDS:
+        row = con.execute("SELECT last_ok FROM boards WHERE board=?", (name,)).fetchone()
+        last = parse_time(row["last_ok"]) if row else None
+        if not last or now_utc() - last >= timedelta(hours=REMOTE_EVERY_HOURS) - timedelta(minutes=10):
+            out.append((name, name, "", ""))
+    return out
 
 
 def read_board(b):
@@ -397,7 +442,7 @@ def rescore(con) -> None:
 def run() -> int:
     con = jobs_db()
     started = time.time()
-    boards = due_boards()
+    boards = due_boards(con)
     with ThreadPoolExecutor(6) as ex:
         results = list(ex.map(read_board, boards))
     now, failed = iso(now_utc()), []
@@ -415,8 +460,8 @@ def run() -> int:
     con.commit()
     rescore(con)
     rows = [as_dict(r) for r in con.execute("SELECT * FROM jobs WHERE closed IS NULL")]
-    message = (f"{len(rows)} open jobs in Saudi Arabia "
-               f"({sum(1 for j in rows if bucket(j['points']) == 3)} top matches), "
+    message = (f"{len(rows)} open jobs ({sum(1 for j in rows if is_saudi(j))} in Saudi Arabia, "
+               f"{sum(1 for j in rows if bucket(j['points']) == 3)} top matches), "
                f"{sum(1 for j in rows if j['first_seen'] >= now)} new")
     if failed:
         message += f". {len(failed)} board(s) failed: " + "; ".join(failed)
