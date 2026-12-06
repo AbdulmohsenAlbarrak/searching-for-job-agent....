@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Job search agent: job openings in Saudi Arabia from company job boards.
+"""Job search agent: openings in Saudi Arabia, ranked for you.
 
-It reads the public job boards of companies that hire in Saudi Arabia and keeps the openings there
-in jobs.db, with when each one was first seen and when it closed.
+It reads the public job boards of companies that hire in Saudi Arabia, keeps the openings in jobs.db
+and ranks them with the settings below.
 
     ./venv/bin/python jobs.py           # one run
-    ./venv/bin/python jobs.py --top 25  # print the newest open jobs without fetching anything
+    ./venv/bin/python jobs.py --top 25  # print the current ranking without fetching anything
 """
 from __future__ import annotations
 
@@ -22,6 +22,39 @@ from pathlib import Path
 import requests
 
 # ---- Settings ----------------------------------------------------------------------------------
+
+# What a good match looks like: tuned for an AI engineer (computer vision and NLP) at the start of
+# their career, based in Riyadh.
+LIKE = {  # words in the job title that make it a better match (they add up to at most 5.5)
+    "ai": 3, "artificial intelligence": 3, "machine learning": 3, "ml": 3, "mlops": 2.5,
+    "deep learning": 3, "vision": 3, "perception": 2.5, "nlp": 3, "natural language": 3, "llm": 3,
+    "genai": 3, "generative": 2.5, "scientist": 2.5, "research": 1.5, "data": 1.5, "python": 2,
+    "engineer": 1, "engineering": 0.5, "developer": 1, "software": 1, "backend": 0.5,
+    "analytics": 0.5, "analyst": 0.5, "automation": 0.5, "autonomous": 1, "robotics": 1,
+    "linux": 0.5, "cloud": 0.5, "flutter": 0.5,
+}
+SKILLS = {  # words in the job ad that match the CV (they add up to at most 1.5)
+    "pytorch": 0.5, "tensorflow": 0.5, "computer vision": 0.5, "object detection": 0.5, "yolo": 0.5,
+    "deep learning": 0.4, "nlp": 0.3, "llm": 0.3, "transformers": 0.3, "scikit-learn": 0.3,
+    "python": 0.2,
+}
+AVOID = {  # words in the job title that make it a worse match
+    "sales": -2, "account executive": -2, "account manager": -1.5, "business development": -1.5,
+    "collections": -2, "driver": -3, "technician": -1.5, "nurse": -3, "accountant": -1.5,
+    "recruiter": -1.5, "talent acquisition": -1.5, "customer service": -1.5, "call center": -2,
+    "warehouse": -2, "cashier": -3, "marketing": -1, "legal": -1.5, "lawyer": -2, "counsel": -1.5,
+    "logistics": -1, "maintenance": -1, "procurement": -1, "treasury": -1, "hr": -1.5,
+    "human resources": -1.5, "payroll": -1.5, "chef": -3, "cook": -3,
+}
+LEVEL = {  # career stage: graduate and junior titles move up, senior ones down
+    "graduate": 3, "fresh": 3, "junior": 2.5, "jr": 2.5, "entry": 2.5, "development program": 2.5,
+    "trainee": 2, "associate": 1.5, "intern": 1.5, "internship": 1.5, "co-op": 0.5, "coop": 0.5,
+    "senior": -1.5, "sr": -1.5, "lead": -2, "staff": -2, "principal": -2.5, "manager": -2,
+    "head": -3, "director": -3, "vp": -3, "vice president": -3, "chief": -3,
+}
+CITY_BONUS = {"riyadh": 3}   # extra points for jobs in these cities
+SAUDI_BONUS = 1              # anywhere else in Saudi Arabia
+SAUDI_NATIONAL_BONUS = 1     # jobs reserved for Saudi nationals
 
 # Company job boards: (board type, board name, company). The board name is the last part of the
 # company's careers address, e.g. boards.greenhouse.io/tamara or apply.workable.com/salla.
@@ -60,6 +93,7 @@ UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) job-search-agent/1.0"}
 KSA = re.compile(r"saudi|\bksa\b|riyadh|jedd?ah?\b|dammam|khobar|dhahran|makkah|mecca|madinah|medina|"
                  r"\bneom\b|tabuk|jubail|yanbu|\bkaec\b|king abdullah economic|\babha\b|qassim|buraidah|\btaif\b", re.I)
 GENERIC = re.compile(r"open application|future (job )?openings?|general application|talent pool|spontaneous", re.I)
+SAUDI_NATIONAL = re.compile(r"saudi (nationals?|only)\b|saudis only", re.I)
 
 
 class BoardError(Exception):
@@ -191,15 +225,78 @@ def read_bamboohr(slug, company):
 READERS = {"greenhouse": read_greenhouse, "ashby": read_ashby, "workable": read_workable,
            "smartrecruiters": read_smartrecruiters, "recruitee": read_recruitee, "bamboohr": read_bamboohr}
 
-# ---- Which jobs to keep ------------------------------------------------------------------------
+# ---- Ranking -----------------------------------------------------------------------------------
+
+
+def patterns(table: dict) -> list:
+    return [(w, v, re.compile(rf"(?<![a-z0-9]){re.escape(w)}(?![a-z0-9])")) for w, v in table.items()]
+
+
+LIKE_P, AVOID_P, LEVEL_P, SKILLS_P = patterns(LIKE), patterns(AVOID), patterns(LEVEL), patterns(SKILLS)
+
+
+def hits(pats, text_: str) -> list:
+    return [(w, v) for w, v, p in pats if p.search(text_)]
+
+
+def place(j: dict) -> tuple[float, bool]:
+    """(location points, keep it?). Kept: jobs in Saudi Arabia."""
+    if not is_saudi(j):
+        return 0, False
+    low = j["location"].lower()
+    return next((v for c, v in CITY_BONUS.items() if c in low), SAUDI_BONUS), True
 
 
 def keep(j: dict) -> bool:
-    return bool(j["title"]) and not GENERIC.search(j["title"]) and is_saudi(j)
+    return bool(j["title"]) and not GENERIC.search(j["title"]) and place(j)[1]
 
 
 def is_saudi(j: dict) -> bool:
     return bool(KSA.search(j["location"]) or KSA.search(j["title"]))
+
+
+def board_level(label: str) -> float:
+    """Experience level some boards give (Workable, SmartRecruiters, Recruitee) when the title has none."""
+    s = label.lower()
+    if "intern" in s:
+        return LEVEL["internship"]
+    if "entry" in s or "graduate" in s:
+        return LEVEL["entry"]
+    if "associate" in s:
+        return LEVEL["associate"]
+    if "director" in s or "executive" in s:
+        return LEVEL["director"]
+    if "senior" in s:
+        return LEVEL["senior"] / 2
+    return 0
+
+
+def rank(j: dict) -> tuple[float, str]:
+    title = j["title"].lower()
+    loc_pts, _ = place(j)
+    likes, avoid, level = hits(LIKE_P, title), hits(AVOID_P, title), hits(LEVEL_P, title)
+    skills = hits(SKILLS_P, (j["description"] or "").lower())
+    s_level = sum(v for _, v in level) if level else board_level(j["level"])
+    nat = SAUDI_NATIONAL_BONUS if SAUDI_NATIONAL.search(j["title"] + " " + (j["description"] or "")) else 0
+    total = (loc_pts + min(5.5, sum(v for _, v in likes)) + max(-4.0, sum(v for _, v in avoid))
+             + max(-3.0, min(3.0, s_level)) + min(1.5, sum(v for _, v in skills)) + nat)
+    why = []
+    if likes:
+        why.append(", ".join(w for w, _ in sorted(likes, key=lambda x: -x[1])[:3]))
+    if level:
+        why.append(" ".join(w for w, _ in level))
+    elif j["level"] and board_level(j["level"]):
+        why.append(j["level"].lower())
+    if skills:
+        why.append("ad mentions " + ", ".join(w for w, _ in sorted(skills, key=lambda x: -x[1])[:3]))
+    if nat:
+        why.append("Saudi nationals")
+    return round(total, 2), " · ".join(why)
+
+
+def bucket(points: float) -> int:
+    """Match level: 3 top match, 2 good match, 1 maybe, 0 weak."""
+    return 3 if points >= 7 else 2 if points >= 5 else 1 if points >= 3 else 0
 
 
 # ---- Storage -----------------------------------------------------------------------------------
@@ -243,6 +340,12 @@ def jobs_db() -> sqlite3.Connection:
     return con
 
 
+def as_dict(r: sqlite3.Row) -> dict:
+    d = dict(r)
+    d["remote"] = bool(d["remote"])
+    return d
+
+
 # ---- One run -----------------------------------------------------------------------------------
 
 
@@ -284,6 +387,13 @@ def store(con, board: str, found: list, now: str) -> None:
     con.commit()
 
 
+def rescore(con) -> None:
+    for r in con.execute("SELECT * FROM jobs WHERE closed IS NULL").fetchall():
+        points, why = rank(as_dict(r))
+        con.execute("UPDATE jobs SET points=?, why=? WHERE uid=?", (points, why, r["uid"]))
+    con.commit()
+
+
 def run() -> int:
     con = jobs_db()
     started = time.time()
@@ -303,9 +413,11 @@ def run() -> int:
                     "ON CONFLICT(board) DO UPDATE SET last_try=excluded.last_try, last_ok=excluded.last_ok, "
                     "kept=excluded.kept, error=NULL", (board, now, now, len(kept)))
     con.commit()
-    count = lambda sql, *a: con.execute(sql, a).fetchone()[0]
-    message = (f"{count('SELECT COUNT(*) FROM jobs WHERE closed IS NULL')} open jobs in Saudi Arabia, "
-               f"{count('SELECT COUNT(*) FROM jobs WHERE first_seen >= ?', now)} new")
+    rescore(con)
+    rows = [as_dict(r) for r in con.execute("SELECT * FROM jobs WHERE closed IS NULL")]
+    message = (f"{len(rows)} open jobs in Saudi Arabia "
+               f"({sum(1 for j in rows if bucket(j['points']) == 3)} top matches), "
+               f"{sum(1 for j in rows if j['first_seen'] >= now)} new")
     if failed:
         message += f". {len(failed)} board(s) failed: " + "; ".join(failed)
     print(f"{message} ({time.time() - started:.0f}s)")
@@ -314,15 +426,15 @@ def run() -> int:
 
 def show_top(n: int) -> None:
     con = jobs_db()
-    for r in con.execute("SELECT first_seen, title, company, location FROM jobs WHERE closed IS NULL "
-                         "ORDER BY first_seen DESC, title LIMIT ?", (n,)):
-        print(f"{r['first_seen'][:10]}  {short(r['title'], 55):55}  {short(r['company'], 16):16}  "
-              f"{short(r['location'], 28)}")
+    for r in con.execute("SELECT points, title, company, location, why FROM jobs WHERE closed IS NULL "
+                         "ORDER BY points DESC LIMIT ?", (n,)):
+        print(f"{r['points']:5.1f}  {short(r['title'], 55):55}  {short(r['company'], 16):16}  "
+              f"{short(r['location'], 28):28}  {r['why']}")
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--top", type=int, metavar="N", help="print the N newest open jobs and stop")
+    ap.add_argument("--top", type=int, metavar="N", help="print the N best open jobs and stop")
     args = ap.parse_args()
     if args.top:
         show_top(args.top)
