@@ -2,7 +2,9 @@
 """Job search agent: openings in Saudi Arabia (and remote ones open to it), ranked for you.
 
 It reads the public job boards of companies that hire in Saudi Arabia, plus two remote-job boards,
-keeps the openings in jobs.db and ranks them with the settings below.
+keeps the openings in jobs.db and ranks them with the settings below. The results go to the Jobs
+tab of the personal feed (http://SERVER_IP:8080). Tapping 👍 Save or 👎 Hide there moves similar
+jobs up or down in later runs.
 
     ./venv/bin/python jobs.py           # one run
     ./venv/bin/python jobs.py --top 25  # print the current ranking without fetching anything
@@ -11,10 +13,13 @@ from __future__ import annotations
 
 import argparse
 import html
+import json
+import math
 import re
 import sqlite3
 import sys
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -24,7 +29,9 @@ import requests
 # ---- Settings ----------------------------------------------------------------------------------
 
 # What a good match looks like: tuned for an AI engineer (computer vision and NLP) at the start of
-# their career, based in Riyadh.
+# their career, based in Riyadh. 👍 and 👎 in the Jobs tab adjust the ranking on top of this.
+LOOKING_FOR = ("AI and machine learning engineering (computer vision, NLP) · graduate and junior roles "
+               "first · Riyadh first, then the rest of Saudi Arabia and remote")
 LIKE = {  # words in the job title that make it a better match (they add up to at most 5.5)
     "ai": 3, "artificial intelligence": 3, "machine learning": 3, "ml": 3, "mlops": 2.5,
     "deep learning": 3, "vision": 3, "perception": 2.5, "nlp": 3, "natural language": 3, "llm": 3,
@@ -87,10 +94,13 @@ COMPANIES = [
 ]
 REMOTE_BOARDS = ["remotive", "remoteok"]  # only jobs open to the region are kept
 REMOTE_EVERY_HOURS = 6                     # these boards ask for only a few requests a day
+REMOTE_PER_COMPANY = 15                    # most remote jobs shown per company, so one big employer
+                                           # can't fill the list (every Saudi job is always shown)
 
 
 HERE = Path(__file__).resolve().parent
 JOBS_DB = HERE / "jobs.db"
+FEED_DB = Path.home() / "personal-feed" / "feed.db"  # the personal feed this writes into
 
 # ---- Helpers -----------------------------------------------------------------------------------
 
@@ -102,6 +112,7 @@ EMEA = re.compile(r"\bemea\b", re.I)
 REMOTE = re.compile(r"remote|home[- ]based|work from home", re.I)
 GENERIC = re.compile(r"open application|future (job )?openings?|general application|talent pool|spontaneous", re.I)
 SAUDI_NATIONAL = re.compile(r"saudi (nationals?|only)\b|saudis only", re.I)
+STOP = {"and", "the", "of", "for", "in", "at", "to", "a", "an", "with", "on", "or", "-", "&", "/"}
 
 
 class BoardError(Exception):
@@ -257,6 +268,7 @@ def read_remoteok(_slug, _company):
 READERS = {"greenhouse": read_greenhouse, "ashby": read_ashby, "workable": read_workable,
            "smartrecruiters": read_smartrecruiters, "recruitee": read_recruitee, "bamboohr": read_bamboohr,
            "remotive": read_remotive, "remoteok": read_remoteok}
+VIA = {"remotive": "via Remotive", "remoteok": "via Remote OK"}  # both ask to be named as the source
 
 # ---- Ranking -----------------------------------------------------------------------------------
 
@@ -310,15 +322,36 @@ def board_level(label: str) -> float:
     return 0
 
 
-def rank(j: dict) -> tuple[float, str]:
+def tokens(title: str, company: str) -> set:
+    return (set(re.findall(r"[a-z][a-z0-9+#.]*", title.lower())) - STOP) | {"@" + company.lower()}
+
+
+def learn(votes: dict, rows: dict) -> dict:
+    """Word weights from your 👍 / 👎. A title word (or company) counts up when it is more common in
+    the jobs you saved than in all open jobs, and down when it is more common in the ones you hid.
+    Words almost every job has, like "engineer", barely move."""
+    open_rows = [r for r in rows.values() if r["closed"] is None]
+    df = Counter(t for r in open_rows for t in tokens(r["title"], r["company"]))
+    n, weights = len(open_rows), Counter()
+    for sign in (1, -1):
+        group = [rows[u] for u, v in votes.items() if u in rows and v * sign > 0]
+        counts = Counter(t for r in group for t in tokens(r["title"], r["company"]))
+        for t, k in counts.items():
+            lift = ((k + 0.5) / (len(group) + 1)) / ((df.get(t, 0) + 0.5) / (n + 1))
+            weights[t] += sign * math.log(lift) * k / (k + 2)  # few votes: smaller steps
+    return dict(weights)
+
+
+def rank(j: dict, learned: dict) -> tuple[float, str]:
     title = j["title"].lower()
     loc_pts, _ = place(j)
     likes, avoid, level = hits(LIKE_P, title), hits(AVOID_P, title), hits(LEVEL_P, title)
     skills = hits(SKILLS_P, (j["description"] or "").lower())
     s_level = sum(v for _, v in level) if level else board_level(j["level"])
     nat = SAUDI_NATIONAL_BONUS if SAUDI_NATIONAL.search(j["title"] + " " + (j["description"] or "")) else 0
+    s_learn = max(-3.0, min(3.0, sum(learned.get(t, 0) for t in tokens(j["title"], j["company"]))))
     total = (loc_pts + min(5.5, sum(v for _, v in likes)) + max(-4.0, sum(v for _, v in avoid))
-             + max(-3.0, min(3.0, s_level)) + min(1.5, sum(v for _, v in skills)) + nat)
+             + max(-3.0, min(3.0, s_level)) + min(1.5, sum(v for _, v in skills)) + nat + s_learn)
     why = []
     if likes:
         why.append(", ".join(w for w, _ in sorted(likes, key=lambda x: -x[1])[:3]))
@@ -330,11 +363,15 @@ def rank(j: dict) -> tuple[float, str]:
         why.append("ad mentions " + ", ".join(w for w, _ in sorted(skills, key=lambda x: -x[1])[:3]))
     if nat:
         why.append("Saudi nationals")
+    if s_learn >= 0.75:
+        why.append("like jobs you saved")
+    elif s_learn <= -0.75:
+        why.append("like jobs you hid")
     return round(total, 2), " · ".join(why)
 
 
 def bucket(points: float) -> int:
-    """Match level: 3 top match, 2 good match, 1 maybe, 0 weak."""
+    """Feed score: 3 top match, 2 good match, 1 maybe, 0 weak (shown only in the Jobs tab)."""
     return 3 if points >= 7 else 2 if points >= 5 else 1 if points >= 3 else 0
 
 
@@ -369,6 +406,7 @@ CREATE TABLE IF NOT EXISTS boards (
     error TEXT
 );
 """
+VOTES_SCHEMA = "CREATE TABLE IF NOT EXISTS job_votes (uid TEXT PRIMARY KEY, vote INTEGER NOT NULL, ts TEXT NOT NULL)"
 
 
 def jobs_db() -> sqlite3.Connection:
@@ -376,6 +414,16 @@ def jobs_db() -> sqlite3.Connection:
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA journal_mode=WAL")
     con.executescript(SCHEMA)
+    return con
+
+
+def feed_db() -> sqlite3.Connection | None:
+    if not FEED_DB.exists():
+        return None
+    con = sqlite3.connect(FEED_DB, timeout=30)
+    con.row_factory = sqlite3.Row
+    con.execute(VOTES_SCHEMA)
+    con.commit()
     return con
 
 
@@ -432,15 +480,105 @@ def store(con, board: str, found: list, now: str) -> None:
     con.commit()
 
 
-def rescore(con) -> None:
-    for r in con.execute("SELECT * FROM jobs WHERE closed IS NULL").fetchall():
-        points, why = rank(as_dict(r))
-        con.execute("UPDATE jobs SET points=?, why=? WHERE uid=?", (points, why, r["uid"]))
+def votes_from(feed) -> dict:
+    if feed is None:
+        return {}
+    return {r["uid"][5:]: r["vote"] for r in feed.execute("SELECT uid, vote FROM job_votes WHERE uid LIKE 'jobs:%'")}
+
+
+def rescore(con, votes: dict) -> None:
+    rows = {r["uid"]: as_dict(r) for r in con.execute("SELECT * FROM jobs")}
+    learned = learn(votes, rows)
+    for uid, j in rows.items():
+        if j["closed"] is None:
+            points, why = rank(j, learned)
+            con.execute("UPDATE jobs SET points=?, why=? WHERE uid=?", (points, why, uid))
     con.commit()
 
 
+def detail_line(j: dict, now: datetime) -> str:
+    parts = [short(j["location"], 60)] if j["location"] else []
+    if j["why"]:
+        parts.append(j["why"])
+    posted = parse_time(j["posted"])
+    if posted and now - posted > timedelta(days=45):
+        parts.append("posted " + posted.strftime("%b %Y"))
+    if j["board"] in VIA:
+        parts.append(VIA[j["board"]])
+    return " · ".join(parts)
+
+
+def shown_jobs(con, votes: dict) -> list:
+    """Open jobs for the feed: every Saudi one, the better remote ones (a few per company), and
+    anything you saved. Reposts of the same title at the same place are shown once."""
+    out, seen, per_company = [], set(), Counter()
+    for r in con.execute("SELECT * FROM jobs WHERE closed IS NULL ORDER BY points DESC, first_seen"):
+        j = as_dict(r)
+        same = (j["company"].lower(), j["title"].lower(), j["location"].lower())
+        if same in seen:
+            continue
+        if not is_saudi(j) and votes.get(j["uid"], 0) <= 0:
+            if bucket(j["points"]) < 1 or per_company[j["company"]] >= REMOTE_PER_COMPANY:
+                continue
+            per_company[j["company"]] += 1
+        seen.add(same)
+        out.append(j)
+    return out
+
+
+def sync_feed(feed, shown: list, votes: dict) -> None:
+    """Make the feed's 'jobs' events match the shown jobs: add or update those, remove the rest."""
+    now, keep_uids = now_utc(), set()
+    for j in shown:
+        posted, first = parse_time(j["posted"]), parse_time(j["first_seen"])
+        ts = posted if posted and posted <= now + timedelta(hours=1) else first
+        score = 3 if votes.get(j["uid"], 0) > 0 else bucket(j["points"])
+        uid = "jobs:" + j["uid"]
+        keep_uids.add(uid)
+        feed.execute(
+            "INSERT INTO events(uid, source, type, subject, title, detail, url, score, ts, created) "
+            "VALUES (?, 'jobs', 'job', ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(uid) DO UPDATE SET subject=excluded.subject, "
+            "title=excluded.title, detail=excluded.detail, url=excluded.url, score=excluded.score, ts=excluded.ts",
+            (uid, j["company"], j["title"], detail_line(j, now), j["url"], score, iso(ts), iso(now)))
+    for r in feed.execute("SELECT uid FROM events WHERE source='jobs'").fetchall():
+        if r["uid"] not in keep_uids:
+            feed.execute("DELETE FROM events WHERE uid=?", (r["uid"],))
+    feed.commit()
+
+
+def set_state(feed, key: str, value) -> None:
+    feed.execute("INSERT INTO state(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                 (key, json.dumps(value, ensure_ascii=False)))
+    feed.commit()
+
+
+def record(feed, status: str, message: str) -> None:
+    """Same row format the collector uses, so the feed's Sources list shows the job search too."""
+    now = iso(now_utc())
+    feed.execute("INSERT INTO runs(source, last_run, status, message, last_ok) VALUES ('jobs', ?, ?, ?, ?) "
+                 "ON CONFLICT(source) DO UPDATE SET last_run=excluded.last_run, status=excluded.status, "
+                 "message=excluded.message, last_ok=COALESCE(excluded.last_ok, runs.last_ok)",
+                 (now, status, message[:300], now if status == "ok" else None))
+    feed.commit()
+
+
+def summary(shown: list, votes: dict) -> dict:
+    day_ago = iso(now_utc() - timedelta(days=1))
+    return {
+        "open": len(shown),
+        "saudi": sum(1 for j in shown if is_saudi(j)),
+        "companies": len({j["company"] for j in shown}),
+        "new_today": sum(1 for j in shown if j["first_seen"] >= day_ago),
+        "top": sum(1 for j in shown if bucket(j["points"]) == 3),
+        "saved": sum(1 for v in votes.values() if v > 0),
+        "hidden": sum(1 for v in votes.values() if v < 0),
+        "looking_for": LOOKING_FOR,
+        "updated": iso(now_utc()),
+    }
+
+
 def run() -> int:
-    con = jobs_db()
+    con, feed = jobs_db(), feed_db()
     started = time.time()
     boards = due_boards(con)
     with ThreadPoolExecutor(6) as ex:
@@ -458,15 +596,22 @@ def run() -> int:
                     "ON CONFLICT(board) DO UPDATE SET last_try=excluded.last_try, last_ok=excluded.last_ok, "
                     "kept=excluded.kept, error=NULL", (board, now, now, len(kept)))
     con.commit()
-    rescore(con)
-    rows = [as_dict(r) for r in con.execute("SELECT * FROM jobs WHERE closed IS NULL")]
-    message = (f"{len(rows)} open jobs ({sum(1 for j in rows if is_saudi(j))} in Saudi Arabia, "
-               f"{sum(1 for j in rows if bucket(j['points']) == 3)} top matches), "
-               f"{sum(1 for j in rows if j['first_seen'] >= now)} new")
+    votes = votes_from(feed)
+    rescore(con, votes)
+    shown = shown_jobs(con, votes)
+    if feed is not None:
+        sync_feed(feed, shown, votes)
+    s = summary(shown, votes)
+    new = sum(1 for j in shown if j["first_seen"] >= now)
+    message = f"{s['open']} jobs shown ({s['saudi']} in Saudi Arabia) from {s['companies']} companies, {new} new"
     if failed:
         message += f". {len(failed)} board(s) failed: " + "; ".join(failed)
+    status = "error" if boards and len(failed) == len(boards) else "ok"
+    if feed is not None:
+        set_state(feed, "jobs:summary", s)
+        record(feed, status, message)
     print(f"{message} ({time.time() - started:.0f}s)")
-    return 1 if boards and len(failed) == len(boards) else 0
+    return 0 if status == "ok" else 1
 
 
 def show_top(n: int) -> None:
