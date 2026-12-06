@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
 """Job search agent: job openings in Saudi Arabia from company job boards.
 
-It reads the public job boards (Greenhouse, Workable, SmartRecruiters, Ashby, Recruitee, BambooHR)
-of companies that hire in Saudi Arabia and prints the openings located there.
+It reads the public job boards of companies that hire in Saudi Arabia and keeps the openings there
+in jobs.db, with when each one was first seen and when it closed.
 
-    ./venv/bin/python jobs.py
+    ./venv/bin/python jobs.py           # one run
+    ./venv/bin/python jobs.py --top 25  # print the newest open jobs without fetching anything
 """
 from __future__ import annotations
 
+import argparse
 import html
 import re
+import sqlite3
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
 
 import requests
 
@@ -46,6 +51,9 @@ COMPANIES = [
 ]
 
 
+HERE = Path(__file__).resolve().parent
+JOBS_DB = HERE / "jobs.db"
+
 # ---- Helpers -----------------------------------------------------------------------------------
 
 UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) job-search-agent/1.0"}
@@ -56,6 +64,14 @@ GENERIC = re.compile(r"open application|future (job )?openings?|general applicat
 
 class BoardError(Exception):
     pass
+
+
+def now_utc() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def plain(markup: str | None, limit: int = 6000) -> str:
@@ -186,7 +202,53 @@ def is_saudi(j: dict) -> bool:
     return bool(KSA.search(j["location"]) or KSA.search(j["title"]))
 
 
+# ---- Storage -----------------------------------------------------------------------------------
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS jobs (
+    uid TEXT PRIMARY KEY,
+    board TEXT NOT NULL,
+    company TEXT NOT NULL,
+    title TEXT NOT NULL,
+    location TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL DEFAULT '',
+    posted TEXT NOT NULL DEFAULT '',
+    level TEXT NOT NULL DEFAULT '',
+    remote INTEGER NOT NULL DEFAULT 0,
+    description TEXT,
+    first_seen TEXT NOT NULL,
+    last_seen TEXT NOT NULL,
+    closed TEXT,
+    points REAL NOT NULL DEFAULT 0,
+    why TEXT NOT NULL DEFAULT '',
+    note TEXT,
+    note_tries INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_board ON jobs(board, closed);
+CREATE TABLE IF NOT EXISTS boards (
+    board TEXT PRIMARY KEY,
+    last_try TEXT,
+    last_ok TEXT,
+    kept INTEGER NOT NULL DEFAULT 0,
+    error TEXT
+);
+"""
+
+
+def jobs_db() -> sqlite3.Connection:
+    con = sqlite3.connect(JOBS_DB, timeout=30)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA journal_mode=WAL")
+    con.executescript(SCHEMA)
+    return con
+
+
 # ---- One run -----------------------------------------------------------------------------------
+
+
+def due_boards() -> list:
+    """(board id, type, name, company) for every board to read this run."""
+    return [(f"{kind}/{slug}", kind, slug, company) for kind, slug, company in COMPANIES]
 
 
 def read_board(b):
@@ -199,23 +261,70 @@ def read_board(b):
         return None, f"{type(e).__name__}: {short(str(e), 120)}"
 
 
-def main() -> int:
-    boards = [(f"{kind}/{slug}", kind, slug, company) for kind, slug, company in COMPANIES]
+def store(con, board: str, found: list, now: str) -> None:
+    """Save the kept jobs of one board, close the ones that are gone."""
+    seen = set()
+    for j in found:
+        uid = f"{board}/{j['key']}"
+        seen.add(uid)
+        cur = con.execute(
+            "UPDATE jobs SET company=?, title=?, location=?, url=?, posted=?, level=?, remote=?, last_seen=?, "
+            "closed=NULL, description=COALESCE(?, description) WHERE uid=?",
+            (j["company"], j["title"], j["location"], j["url"], j["posted"], j["level"], int(j["remote"]), now,
+             j["description"], uid))
+        if cur.rowcount == 0:
+            con.execute(
+                "INSERT INTO jobs(uid, board, company, title, location, url, posted, level, remote, description, "
+                "first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (uid, board, j["company"], j["title"], j["location"], j["url"], j["posted"], j["level"],
+                 int(j["remote"]), j["description"], now, now))
+    for r in con.execute("SELECT uid FROM jobs WHERE board=? AND closed IS NULL", (board,)).fetchall():
+        if r["uid"] not in seen:
+            con.execute("UPDATE jobs SET closed=? WHERE uid=?", (now, r["uid"]))
+    con.commit()
+
+
+def run() -> int:
+    con = jobs_db()
+    started = time.time()
+    boards = due_boards()
     with ThreadPoolExecutor(6) as ex:
         results = list(ex.map(read_board, boards))
-    total = 0
+    now, failed = iso(now_utc()), []
     for (board, kind, slug, company), (found, err) in zip(boards, results):
         if err is not None:
-            print(f"{company}: failed ({err})", file=sys.stderr)
+            failed.append(f"{slug or kind}: {err}")
+            con.execute("INSERT INTO boards(board, last_try, error) VALUES (?, ?, ?) ON CONFLICT(board) DO UPDATE "
+                        "SET last_try=excluded.last_try, error=excluded.error", (board, now, err))
             continue
         kept = [j for j in found if keep(j)]
-        total += len(kept)
-        print(f"\n{company}: {len(kept)} of {len(found)} jobs are in Saudi Arabia")
-        for j in kept:
-            print(f"  {short(j['title'], 60):60}  {short(j['location'], 30)}")
-    print(f"\n{total} jobs in Saudi Arabia from {len(boards)} boards")
-    return 0
+        store(con, board, kept, now)
+        con.execute("INSERT INTO boards(board, last_try, last_ok, kept, error) VALUES (?, ?, ?, ?, NULL) "
+                    "ON CONFLICT(board) DO UPDATE SET last_try=excluded.last_try, last_ok=excluded.last_ok, "
+                    "kept=excluded.kept, error=NULL", (board, now, now, len(kept)))
+    con.commit()
+    count = lambda sql, *a: con.execute(sql, a).fetchone()[0]
+    message = (f"{count('SELECT COUNT(*) FROM jobs WHERE closed IS NULL')} open jobs in Saudi Arabia, "
+               f"{count('SELECT COUNT(*) FROM jobs WHERE first_seen >= ?', now)} new")
+    if failed:
+        message += f". {len(failed)} board(s) failed: " + "; ".join(failed)
+    print(f"{message} ({time.time() - started:.0f}s)")
+    return 1 if boards and len(failed) == len(boards) else 0
+
+
+def show_top(n: int) -> None:
+    con = jobs_db()
+    for r in con.execute("SELECT first_seen, title, company, location FROM jobs WHERE closed IS NULL "
+                         "ORDER BY first_seen DESC, title LIMIT ?", (n,)):
+        print(f"{r['first_seen'][:10]}  {short(r['title'], 55):55}  {short(r['company'], 16):16}  "
+              f"{short(r['location'], 28)}")
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--top", type=int, metavar="N", help="print the N newest open jobs and stop")
+    args = ap.parse_args()
+    if args.top:
+        show_top(args.top)
+    else:
+        sys.exit(run())
