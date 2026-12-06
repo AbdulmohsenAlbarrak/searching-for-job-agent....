@@ -178,12 +178,16 @@ def job(key, company, title, location, url, posted="", description=None, remote=
 
 
 # ---- Job boards --------------------------------------------------------------------------------
-# Each reader returns every job on one board.
+# Each reader returns every job on one board. description=None means "fetch it later if kept".
 
 def read_greenhouse(slug, company):
     data = get_json(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs")
     return [job(j["id"], company, j.get("title"), (j.get("location") or {}).get("name", ""), j.get("absolute_url"),
                 j.get("first_published") or j.get("updated_at")) for j in data.get("jobs", [])]
+
+
+def detail_greenhouse(slug, key):
+    return plain(get_json(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs/{key}").get("content")), None
 
 
 def read_ashby(slug, company):
@@ -228,6 +232,14 @@ def read_smartrecruiters(slug, company):
             return out
 
 
+def detail_smartrecruiters(slug, key):
+    d = get_json(f"https://api.smartrecruiters.com/v1/companies/{slug}/postings/{key}")
+    sections = (d.get("jobAd") or {}).get("sections") or {}
+    body = "\n".join((sections.get(k) or {}).get("text", "") for k in ("jobDescription", "qualifications",
+                                                                       "additionalInformation"))
+    return plain(body), d.get("postingUrl")
+
+
 def read_recruitee(slug, company):
     data = get_json(f"https://{slug}.recruitee.com/api/offers/")
     out = []
@@ -253,6 +265,11 @@ def read_bamboohr(slug, company):
     return out
 
 
+def detail_bamboohr(slug, key):
+    opening = (get_json(f"https://{slug}.bamboohr.com/careers/{key}/detail").get("result") or {}).get("jobOpening") or {}
+    return plain(opening.get("description")), opening.get("jobOpeningShareUrl")
+
+
 def read_remotive(_slug, _company):
     data = get_json("https://remotive.com/api/remote-jobs")
     return [job(j["id"], j.get("company_name"), j.get("title"), j.get("candidate_required_location"), j.get("url"),
@@ -268,6 +285,7 @@ def read_remoteok(_slug, _company):
 READERS = {"greenhouse": read_greenhouse, "ashby": read_ashby, "workable": read_workable,
            "smartrecruiters": read_smartrecruiters, "recruitee": read_recruitee, "bamboohr": read_bamboohr,
            "remotive": read_remotive, "remoteok": read_remoteok}
+DETAILS = {"greenhouse": detail_greenhouse, "smartrecruiters": detail_smartrecruiters, "bamboohr": detail_bamboohr}
 VIA = {"remotive": "via Remotive", "remoteok": "via Remote OK"}  # both ask to be named as the source
 
 # ---- Ranking -----------------------------------------------------------------------------------
@@ -480,6 +498,26 @@ def store(con, board: str, found: list, now: str) -> None:
     con.commit()
 
 
+def fill_details(con, limit: int = 80) -> int:
+    """Fetch the ad text, best matches first, on boards whose job list leaves it out."""
+    rows = [r for r in con.execute("SELECT uid, board FROM jobs WHERE closed IS NULL AND description IS NULL "
+                                   "AND points >= 2 ORDER BY points DESC")
+            if r["board"].split("/")[0] in DETAILS][:limit]
+
+    def one(r):
+        kind, slug, key = r["uid"].split("/", 2)
+        try:
+            return r["uid"], DETAILS[kind](slug, key)
+        except Exception:
+            return r["uid"], ("", None)  # no text: rank on the title alone
+
+    with ThreadPoolExecutor(4) as ex:
+        for uid, (desc, url) in ex.map(one, rows):
+            con.execute("UPDATE jobs SET description=?, url=COALESCE(?, url) WHERE uid=?", (desc, url, uid))
+    con.commit()
+    return len(rows)
+
+
 def votes_from(feed) -> dict:
     if feed is None:
         return {}
@@ -598,6 +636,8 @@ def run() -> int:
     con.commit()
     votes = votes_from(feed)
     rescore(con, votes)
+    if fill_details(con):  # ad texts add the skill and "Saudi nationals" points
+        rescore(con, votes)
     shown = shown_jobs(con, votes)
     if feed is not None:
         sync_feed(feed, shown, votes)
