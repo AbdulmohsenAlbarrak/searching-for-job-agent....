@@ -4,7 +4,8 @@
 It reads the public job boards of companies that hire in Saudi Arabia, plus two remote-job boards,
 keeps the openings in jobs.db and ranks them with the settings below. The results go to the Jobs
 tab of the personal feed (http://SERVER_IP:8080). Tapping 👍 Save or 👎 Hide there moves similar
-jobs up or down in later runs.
+jobs up or down in later runs. At night the local LLM (Ollama) writes a one-line summary for the
+best matches.
 
     ./venv/bin/python jobs.py           # one run
     ./venv/bin/python jobs.py --top 25  # print the current ranking without fetching anything
@@ -23,6 +24,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import requests
 
@@ -98,10 +100,18 @@ REMOTE_EVERY_HOURS = 6                     # these boards ask for only a few req
 REMOTE_PER_COMPANY = 15                    # most remote jobs shown per company, so one big employer
                                            # can't fill the list (every Saudi job is always shown)
 
+# Night-time summaries by the local LLM. This CPU writes about one word a second, so it only
+# runs in these hours (Riyadh time), on a few jobs per run, using half the CPU threads.
+OLLAMA_URL = "http://localhost:11434"
+LLM_MODEL = "llama3.2:3b"
+LLM_HOURS = range(1, 7)
+LLM_PER_RUN = 2
+LLM_THREADS = 2
 
 HERE = Path(__file__).resolve().parent
 JOBS_DB = HERE / "jobs.db"
 FEED_DB = Path.home() / "personal-feed" / "feed.db"  # the personal feed this writes into
+TZ = ZoneInfo("Asia/Riyadh")
 
 # ---- Helpers -----------------------------------------------------------------------------------
 
@@ -116,6 +126,8 @@ SAUDI_NATIONAL = re.compile(r"saudi (nationals?|only)\b|saudis only", re.I)
 AI_TITLE = re.compile(r"(?<![a-z])(ai|artificial intelligence|machine learning|ml|mlops|deep learning|computer vision|"
                       r"vision|nlp|natural language|llms?|genai|generative|agentic|data scien\w*)(?![a-z])", re.I)
 ENG_TITLE = re.compile(r"engineer|developer|scientist|research|architect|tech lead|specialist", re.I)
+FOCUS = re.compile(r"responsibilit|what you.?ll do|the role|role overview|job description|key duties|"
+                   r"requirements|qualifications|what we.?re looking for|about the job", re.I)
 STOP = {"and", "the", "of", "for", "in", "at", "to", "a", "an", "with", "on", "or", "-", "&", "/"}
 
 
@@ -567,7 +579,8 @@ def detail_line(j: dict, now: datetime) -> str:
         parts.append("posted " + posted.strftime("%b %Y"))
     if j["board"] in VIA:
         parts.append(VIA[j["board"]])
-    return " · ".join(parts)
+    line = " · ".join(parts)
+    return line + (" — " + j["note"] if j["note"] else "")
 
 
 def shown_jobs(con, votes: dict) -> list:
@@ -639,6 +652,68 @@ def summary(shown: list, votes: dict) -> dict:
     }
 
 
+# ---- Night-time LLM summaries ------------------------------------------------------------------
+
+
+def mem_available_gb() -> float:
+    try:
+        for line in open("/proc/meminfo"):
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) / 1048576
+    except OSError:
+        pass
+    return 0.0
+
+
+def model_loaded() -> bool:
+    try:
+        return any(m.get("name") == LLM_MODEL for m in requests.get(f"{OLLAMA_URL}/api/ps", timeout=10).json()
+                   .get("models", []))
+    except (requests.RequestException, ValueError):
+        return False
+
+
+def summarize(j: dict) -> str:
+    ad = j["description"]
+    m = FOCUS.search(ad)
+    if m and m.start() < len(ad) - 200:
+        ad = ad[m.start():]  # skip the "about us" part most ads open with
+    prompt = ("Summarize this job ad in one sentence of at most 25 words for a job seeker: what the job is, the "
+              "must-have skills, and the years of experience if stated. Reply with the sentence only.\n\n"
+              f"Title: {j['title']}\nCompany: {j['company']}\nLocation: {j['location']}\nAd: {ad[:900]}")
+    r = requests.post(f"{OLLAMA_URL}/api/generate", timeout=1500, json={
+        "model": LLM_MODEL, "prompt": prompt, "stream": False, "keep_alive": "2m",
+        "options": {"num_predict": 60, "temperature": 0.2, "num_thread": LLM_THREADS, "num_ctx": 1024}})
+    r.raise_for_status()
+    lines = [s.strip().strip('"') for s in r.json().get("response", "").splitlines() if s.strip()]
+    return short(lines[0], 220) if lines else ""
+
+
+def llm_notes(con, shown: list) -> int:
+    """Summarize the best shown jobs that have no summary yet. Returns how many were done."""
+    if datetime.now(TZ).hour not in LLM_HOURS:
+        return 0
+    rows = [j for j in shown if j["note"] is None and j["note_tries"] < 2 and j["description"]
+            and bucket(j["points"]) >= 2][:LLM_PER_RUN]
+    if not rows or (not model_loaded() and mem_available_gb() < 2.4):
+        return 0  # loading the model needs about 2.3 GB; skip rather than push the laptop into swap
+    done = 0
+    for j in rows:
+        con.execute("UPDATE jobs SET note_tries = note_tries + 1 WHERE uid=?", (j["uid"],))
+        con.commit()
+        try:
+            note = summarize(j)
+        except (requests.RequestException, ValueError) as e:
+            print(f"LLM summary failed for {j['title']}: {e}", file=sys.stderr)
+            break  # Ollama is down or too slow: try again next run
+        if note:
+            con.execute("UPDATE jobs SET note=? WHERE uid=?", (note, j["uid"]))
+            con.commit()
+            j["note"] = note
+            done += 1
+    return done
+
+
 def run() -> int:
     con, feed = jobs_db(), feed_db()
     started = time.time()
@@ -666,11 +741,16 @@ def run() -> int:
     shown = shown_jobs(con, votes)
     if feed is not None:
         sync_feed(feed, shown, votes)
+    notes = llm_notes(con, shown)
+    if notes and feed is not None:
+        sync_feed(feed, shown, votes)
     s = summary(shown, votes)
     new = sum(1 for j in shown if j["first_seen"] >= now)
     message = f"{s['open']} jobs shown ({s['saudi']} in Saudi Arabia) from {s['companies']} companies, {new} new"
     if saved:
         message += f", {saved} Riyadh AI jobs saved for you"
+    if notes:
+        message += f", {notes} summarized"
     if failed:
         message += f". {len(failed)} board(s) failed: " + "; ".join(failed)
     status = "error" if boards and len(failed) == len(boards) else "ok"
