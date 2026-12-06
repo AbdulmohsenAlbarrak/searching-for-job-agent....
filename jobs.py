@@ -59,6 +59,7 @@ LEVEL = {  # career stage: graduate and junior titles move up, senior ones down
     "senior": -1.5, "sr": -1.5, "lead": -2, "staff": -2, "principal": -2.5, "manager": -2,
     "head": -3, "director": -3, "vp": -3, "vice president": -3, "chief": -3,
 }
+AUTO_SAVE_RIYADH_AI = True   # 👍 every Riyadh job with an AI engineering title, once (an undo sticks)
 CITY_BONUS = {"riyadh": 3}   # extra points for jobs in these cities
 SAUDI_BONUS = 1              # anywhere else in Saudi Arabia
 REMOTE_BONUS = 1             # remote jobs open to Saudi Arabia, the Middle East or the whole world
@@ -112,6 +113,9 @@ EMEA = re.compile(r"\bemea\b", re.I)
 REMOTE = re.compile(r"remote|home[- ]based|work from home", re.I)
 GENERIC = re.compile(r"open application|future (job )?openings?|general application|talent pool|spontaneous", re.I)
 SAUDI_NATIONAL = re.compile(r"saudi (nationals?|only)\b|saudis only", re.I)
+AI_TITLE = re.compile(r"(?<![a-z])(ai|artificial intelligence|machine learning|ml|mlops|deep learning|computer vision|"
+                      r"vision|nlp|natural language|llms?|genai|generative|agentic|data scien\w*)(?![a-z])", re.I)
+ENG_TITLE = re.compile(r"engineer|developer|scientist|research|architect|tech lead|specialist", re.I)
 STOP = {"and", "the", "of", "for", "in", "at", "to", "a", "an", "with", "on", "or", "-", "&", "/"}
 
 
@@ -423,6 +427,7 @@ CREATE TABLE IF NOT EXISTS boards (
     kept INTEGER NOT NULL DEFAULT 0,
     error TEXT
 );
+CREATE TABLE IF NOT EXISTS auto_saved (uid TEXT PRIMARY KEY, ts TEXT NOT NULL);
 """
 VOTES_SCHEMA = "CREATE TABLE IF NOT EXISTS job_votes (uid TEXT PRIMARY KEY, vote INTEGER NOT NULL, ts TEXT NOT NULL)"
 
@@ -522,6 +527,25 @@ def votes_from(feed) -> dict:
     if feed is None:
         return {}
     return {r["uid"][5:]: r["vote"] for r in feed.execute("SELECT uid, vote FROM job_votes WHERE uid LIKE 'jobs:%'")}
+
+
+def auto_save(con, feed, votes: dict) -> int:
+    """👍 Riyadh jobs whose title is AI engineering. Each job only once, so taking it back sticks."""
+    if feed is None or not AUTO_SAVE_RIYADH_AI:
+        return 0
+    done, now, n = {r["uid"] for r in con.execute("SELECT uid FROM auto_saved")}, iso(now_utc()), 0
+    for r in con.execute("SELECT uid, title, location FROM jobs WHERE closed IS NULL").fetchall():
+        title = r["title"]
+        if (r["uid"] in done or r["uid"] in votes or "riyadh" not in r["location"].lower()
+                or not (AI_TITLE.search(title) and ENG_TITLE.search(title)) or hits(AVOID_P, title.lower())):
+            continue
+        feed.execute("INSERT OR IGNORE INTO job_votes(uid, vote, ts) VALUES (?, 1, ?)", ("jobs:" + r["uid"], now))
+        con.execute("INSERT OR IGNORE INTO auto_saved(uid, ts) VALUES (?, ?)", (r["uid"], now))
+        votes[r["uid"]] = 1
+        n += 1
+    feed.commit()
+    con.commit()
+    return n
 
 
 def rescore(con, votes: dict) -> None:
@@ -635,6 +659,7 @@ def run() -> int:
                     "kept=excluded.kept, error=NULL", (board, now, now, len(kept)))
     con.commit()
     votes = votes_from(feed)
+    saved = auto_save(con, feed, votes)
     rescore(con, votes)
     if fill_details(con):  # ad texts add the skill and "Saudi nationals" points
         rescore(con, votes)
@@ -644,6 +669,8 @@ def run() -> int:
     s = summary(shown, votes)
     new = sum(1 for j in shown if j["first_seen"] >= now)
     message = f"{s['open']} jobs shown ({s['saudi']} in Saudi Arabia) from {s['companies']} companies, {new} new"
+    if saved:
+        message += f", {saved} Riyadh AI jobs saved for you"
     if failed:
         message += f". {len(failed)} board(s) failed: " + "; ".join(failed)
     status = "error" if boards and len(failed) == len(boards) else "ok"
